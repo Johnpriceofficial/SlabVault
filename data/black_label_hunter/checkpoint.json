@@ -1,0 +1,33 @@
+{
+ "checkpoint_version": 1,
+ "created": "2026-12-11",
+ "branch": "claude/black-label-hunter-audit-mjw323",
+ "inventory": {
+  "raw_active": 1293,
+  "raw_with_value": 1004,
+  "raw_without_value": 289,
+  "cgc_pristine_10": 434,
+  "psa_10": 16,
+  "target_total": 1743,
+  "slab_register_rows": 450
+ },
+ "images": {
+  "acquired": 0,
+  "reason": "proxy blocks gradedcardvalue.com, beckett.com, supabase storage host; Drive connector refuses >10MB originals (raw scans 13-14MB)"
+ },
+ "results_completed": {
+  "validated_measurements": 0,
+  "verified_exclusions": 0,
+  "submission_qualified": 0
+ },
+ "preliminary_stored_triage": {
+  "FRONT_UNRESOLVED_NOT_MEASURABLE": 955,
+  "FRONT_OBSERVED_OUTSIDE_UNVALIDATED": 280,
+  "FRONT_UNRESOLVED_IMPRECISE": 22,
+  "FRONT_UNRESOLVED_NO_RECORD": 2,
+  "FRONT_CONSISTENT_BACK_UNRESOLVED_NOT_MEASURABLE": 31,
+  "FRONT_CONSISTENT_BACK_UNRESOLVED_IMPRECISE": 2,
+  "POTENTIAL_CANDIDATE_ON_STORED_CENTERING": 1
+ },
+ "next": "run tools/black_label_hunter/acquire_images.py on an authorized machine; then measure with the validated GradeIQ engine (not modified here)"
+}

@@ -31,3 +31,13 @@ Front classification used |share-50| vs stored interval; interval semantics assu
 ## Status
 SUBMISSION QUALIFIED: 0. Nothing here changes the six candidates' status. Not done: slab screening (no images), Beckett standards re-verification
 (site blocked; Drive gate doc dated 2026-11-07 records 50/50 front, 55/45 back), population/market data, exact-print references, corner/edge/surface audit.
+
+## Update (continuation, same day)
+- Per-card registers committed: `data/black_label_hunter/raw_register.csv` (1,293 raw, 289 unvalued kept), `slab_register.csv` (450), `candidates.json`, `checkpoint.json`.
+- Engine units verified by reproducing stored numbers (`ENGINE_FINDINGS.md`): shares are LEFT/TOP shares, intervals are +/- percentage points. Earlier triage assumption confirmed.
+- Pikachu #282 back "conflict" explained: stored back has a 12 px left-border uncertainty (59.3 +/- 5.6); manual 53.4/46.6 lies at the interval edge. Unresolved, not rejected.
+- Triage is now labelled PRELIMINARY for every card; no card is DISQUALIFIED. 955 fronts unresolved, 280 observed outside 50/50 (unvalidated), 22 imprecise, 33 front-consistent with unresolved back, 1 with all four axes consistent.
+- New unvalidated lead: raw #301 Abomasnow TG01 (no market value). Stored front 48.6/48.9, back 47.8/49.1, all consistent. Needs images, validation, and a value/population check before any decision.
+- Raw originals live in Drive (one 13-14 MB PNG per specimen, `drive_file_id` in the register) and are refused by the Drive connector (10 MB limit). Slab images (2 CGC-API images per cert, 447 of 450 slabs) are in Supabase Storage, blocked by the proxy. Offline acquisition package: `OFFLINE_PACKAGE.md`.
+- Earlier 73-card register: not found in Drive (searched titles/text for audit, centering, Black Label, scan), the DB or the repo. Historical results stay unverified.
+- Not modified: production DB, measurement engine. Tests: `python3 -I tests/test_black_label_hunter.py` (5 pass).
