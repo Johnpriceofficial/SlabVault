@@ -133,6 +133,22 @@ class Guards(Base):
         self.write_reg([["u1", "152", "1", "d1", "a.png", "1", "aa"]])
         with self.assertRaises(SystemExit): A.main(["--register-dir", self.reg, "--out", self.out])   # real run, no roster
         self.assertEqual(A.main(["--register-dir", self.reg, "--out", self.out, "--dry-run"]), 0)      # dry run needs none
+    def test_roster_preflight_refuses_duplicates_and_uppercase_and_prints_no_hashes(self):
+        import io, contextlib
+        h = H(b"q"); r = os.path.join(self.tmp.name, "d.txt")
+        open(r, "w").write(h + "\n" + h + "\n")
+        with self.assertRaises(SystemExit): A.load_protected_roster(r)
+        open(r, "w").write(h.upper() + "\n")
+        with self.assertRaises(SystemExit): A.load_protected_roster(r)
+        open(r, "w").write(h + "\n"); buf = io.StringIO()
+        with contextlib.redirect_stderr(buf): A.load_protected_roster(r)
+        self.assertIn("1 hashes", buf.getvalue()); self.assertNotIn(h, buf.getvalue())
+    def test_selftest_passes_only_when_file_is_covered(self):
+        f = os.path.join(self.tmp.name, "orig.png"); open(f, "wb").write(b"known original")
+        r = os.path.join(self.tmp.name, "r.txt"); open(r, "w").write(H(b"known original") + "\n")
+        self.assertEqual(A.main(["--selftest", r, "--selftest-file", f]), 0)
+        open(r, "w").write(H(b"something else") + "\n")
+        self.assertEqual(A.main(["--selftest", r, "--selftest-file", f]), 1)
     def test_bad_roster_line_fails_closed(self):
         r = os.path.join(self.tmp.name, "r.txt"); open(r, "w").write("notahash\n")
         with self.assertRaises(SystemExit): A.load_protected_roster(r)

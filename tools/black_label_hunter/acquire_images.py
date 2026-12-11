@@ -44,19 +44,38 @@ def guard_credentials(environ):
         if role == "service_role": raise SystemExit("refusing to start: SUPABASE_READ_KEY is a service_role key.")
 
 def load_protected_roster(path):
-    """One SHA-256 per line ('#' comments allowed), exported from the GradeIQ protected roster/overlay. Fails closed if
-    unreadable, empty or malformed. Each hash MUST be the SHA-256 of the ORIGINAL FILE BYTES (the same bytes this tool hashes
-    on download), never of decoded pixels or a re-encoded copy."""
-    hs = set()
+    """Preflight + load. One lowercase SHA-256 per line ('#' comments allowed). Refuses (never repairs) a roster that is
+    unreadable, empty, malformed, contains uppercase hex, or contains duplicate hashes. Prints only counts, never hashes.
+    Each hash MUST be the SHA-256 of the ORIGINAL FILE BYTES (what this tool hashes on download), never of decoded pixels."""
+    hs, total = set(), 0
     with open(path) as fh:
-        for line in fh:
-            t = line.split("#")[0].strip().lower()
-            if t:
-                if not re.fullmatch(r"[0-9a-f]{64}", t): raise SystemExit("protected roster contains a non-SHA-256 line")
-                hs.add(t)
+        for n, line in enumerate(fh, 1):
+            t = line.split("#")[0].strip()
+            if not t: continue
+            total += 1
+            if re.fullmatch(r"[0-9a-fA-F]{64}", t) is None: raise SystemExit(f"protected roster line {n} is not a SHA-256")
+            if t != t.lower(): raise SystemExit(f"protected roster line {n} has uppercase hex (mixed case refused; normalise to lowercase and re-export)")
+            if t in hs: raise SystemExit(f"protected roster line {n} duplicates an earlier hash (refused)")
+            hs.add(t)
     if not hs: raise SystemExit("protected roster is empty: refusing to start (an empty roster enforces nothing)")
+    print(f"roster preflight OK: {len(hs)} hashes", file=sys.stderr)
     return frozenset(hs)
-CHUNK = 1 << 20
+
+def selftest(roster_path, sample_path):
+    """Prove a known original file is quarantined by the real finalize() path under this roster. Returns exit code."""
+    import shutil, tempfile
+    protected = load_protected_roster(roster_path)
+    h = hashlib.sha256(); n = 0
+    with open(sample_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""): h.update(chunk); n += len(chunk)
+    with tempfile.TemporaryDirectory() as td:
+        part = os.path.join(td, ".p"); shutil.copyfile(sample_path, part)
+        item = {"expected_sha256": "", "expected_bytes": 0, "kind": "selftest", "key": "selftest", "name": "x.png",
+                "expected_sha256_origin": "", "ref": "selftest", "source": "local"}
+        rec = finalize(item, n, h.hexdigest(), td, part, protected)
+    ok = rec["status"] == "PROTECTED_ROSTER_MATCH"
+    print(f"SELFTEST {'PASS: file is in the roster and would be quarantined' if ok else 'FAIL: file is NOT covered by the roster'} (roster hashes: {len(protected)})")
+    return 0 if ok else 1
 
 def sha256_bytes(b): return hashlib.sha256(b).hexdigest()
 
@@ -225,11 +244,17 @@ def run(items, out, env, verify_existing=False, protected=frozenset()):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--register-dir", required=True); ap.add_argument("--out", required=True)
+    ap.add_argument("--register-dir"); ap.add_argument("--out")
+    ap.add_argument("--selftest", metavar="ROSTER", help="with --selftest-file: prove a known original is quarantined by ROSTER")
+    ap.add_argument("--selftest-file", metavar="FILE")
     ap.add_argument("--only-priority", action="store_true"); ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--protected-roster", required=False, help="file of protected SHA-256s (GradeIQ roster+overlay); matches are quarantined")
     ap.add_argument("--verify-existing", action="store_true", help="re-hash files already acquired")
     a = ap.parse_args(argv)
+    if a.selftest or a.selftest_file:
+        if not (a.selftest and a.selftest_file): raise SystemExit("--selftest needs ROSTER and --selftest-file")
+        return selftest(a.selftest, a.selftest_file)
+    if not (a.register_dir and a.out): raise SystemExit("--register-dir and --out are required")
     guard_credentials(os.environ)
     if not a.dry_run and not a.protected_roster:
         raise SystemExit("refusing to start: --protected-roster is required for real acquisition (population separation)")
