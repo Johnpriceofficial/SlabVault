@@ -1,6 +1,8 @@
 # Black Label Hunter — authorized-Mac runbook (NOT YET EXECUTED)
 
-No step below has been run by the author. Inspect each output before proceeding. Never paste credentials into chat or Git;
+No step below has been run by the author. Inspect each output before proceeding. Do owner steps first: (a) set the Drive originals and parent folder to Restricted, (b) make SlabVault private, (c) copy `private/` off the cloud container.
+Population separation: export the SHA-256s of the GradeIQ protected roster/overlay to `private/protected_roster_sha256.txt` first; any acquired image that matches is quarantined and never measured. Nothing from this audit may tune, qualify or promote anything in GradeIQ.
+Expected: dry run prints `14 planned`; acquisition ends with `not_yet_acquired: 0` and exit 0; a PROTECTED_ROSTER_MATCH, HASH_MISMATCH or SIZE_MISMATCH item stays in `quarantine/` and the exit code is non-zero. Never paste credentials into chat or Git;
 export them in the shell session only. Keep everything under the gitignored `private/` directory.
 
 ```bash
@@ -12,16 +14,18 @@ mkdir -p private/black_label_hunter private/originals
 # 2. Copy the private registers you saved from the cloud session into private/black_label_hunter/ (raw_register.csv, slab_register.csv)
 ls -l private/black_label_hunter/*.csv
 # 3. Dependencies (acquisition script is stdlib-only). GradeIQ engine needs the interpreter it pins (3.12.13):
-git clone git@github.com:Johnpriceofficial/gradeiq-engine.git ~/gradeiq-engine && git -C ~/gradeiq-engine checkout 57ff8c6
+git clone git@github.com:Johnpriceofficial/gradeiq-engine.git ~/gradeiq-engine
+# Real-card runs use the FROZEN tree 45bc3215e8b2a4cd5dffcae0ca5fc70ab6d2bf8d (NOT main 57ff8c6). Verify before any read:
+git -C ~/gradeiq-engine checkout 45bc3215e8b2a4cd5dffcae0ca5fc70ab6d2bf8d && git -C ~/gradeiq-engine status --porcelain   # must print nothing
 python3 --version   # compare with the engine's pinned 3.12.13; create the venv from that interpreter
 # 4. Credentials from your own secret store, env only (do not echo)
 read -rs GDRIVE_ACCESS_TOKEN; export GDRIVE_ACCESS_TOKEN
-read -rs SUPABASE_SERVICE_KEY; export SUPABASE_SERVICE_KEY
+read -rs SUPABASE_READ_KEY; export SUPABASE_READ_KEY   # read-only role or anon key; the tool refuses service_role
 export SUPABASE_URL="https://<your-project-ref>.supabase.co"
 # 5. Self-test, plan, then acquire the 14 priority files (6 raw scans + 8 slab images)
 python3 -I tests/test_black_label_hunter.py
 python3 tools/black_label_hunter/acquire_images.py --register-dir private/black_label_hunter --out private/originals --only-priority --dry-run
-python3 tools/black_label_hunter/acquire_images.py --register-dir private/black_label_hunter --out private/originals --only-priority
+python3 tools/black_label_hunter/acquire_images.py --register-dir private/black_label_hunter --out private/originals --only-priority --protected-roster private/protected_roster_sha256.txt
 # 6. Integrity re-hash of everything acquired
 python3 tools/black_label_hunter/acquire_images.py --register-dir private/black_label_hunter --out private/originals --only-priority --verify-existing
 shasum -a 256 private/originals/*/* > private/originals/SHA256SUMS.local

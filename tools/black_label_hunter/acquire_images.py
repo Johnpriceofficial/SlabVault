@@ -9,7 +9,8 @@ Sources (read-only):
   raw cards -> original scanner PNG in Google Drive      (one side-by-side image per specimen)
   slabs     -> cert images in Supabase Storage           (bucket/path)
 Credentials are read ONLY from the environment, never written to disk or logged:
-  GDRIVE_ACCESS_TOKEN (drive.readonly), SUPABASE_URL, SUPABASE_SERVICE_KEY
+  GDRIVE_ACCESS_TOKEN (drive.readonly scope ONLY), SUPABASE_URL, SUPABASE_READ_KEY (a read-only role key, never service_role)
+  The tool REFUSES TO START if SUPABASE_SERVICE_KEY / SUPABASE_SERVICE_ROLE_KEY is set or the read key decodes to role service_role.
 Register inputs live in a PRIVATE, gitignored directory and are never committed:
   <register-dir>/raw_register.csv, <register-dir>/slab_register.csv
 
@@ -26,7 +27,32 @@ import argparse, csv, hashlib, http.client, json, os, re, sys, time, urllib.erro
 PRIORITY_RAW_SERIALS = {"152", "771", "772", "786", "282", "301"}
 PRIORITY_CERTS = {"6272795009", "6228927021", "6228927022", "6161798138"}
 DONE = {"OK", "OK_NO_EXPECTED_HASH"}
-TERMINAL = DONE | {"HASH_MISMATCH", "SIZE_MISMATCH", "MISSING_AT_SOURCE"}
+TERMINAL = DONE | {"HASH_MISMATCH", "SIZE_MISMATCH", "MISSING_AT_SOURCE", "PROTECTED_ROSTER_MATCH"}
+BROAD_ENV = ("SUPABASE_SERVICE_KEY", "SUPABASE_SERVICE_ROLE_KEY")
+
+def guard_credentials(environ):
+    """Refuse broader-than-needed credentials. Returns nothing; raises SystemExit. Never prints values."""
+    for k in BROAD_ENV:
+        if environ.get(k): raise SystemExit(f"refusing to start: {k} is set (bypasses row-level security). Unset it and use SUPABASE_READ_KEY.")
+    tok = environ.get("SUPABASE_READ_KEY", "")
+    if tok.count(".") == 2:
+        import base64
+        try:
+            pad = tok.split(".")[1]; role = json.loads(base64.urlsafe_b64decode(pad + "=" * (-len(pad) % 4))).get("role")
+        except Exception:
+            role = None
+        if role == "service_role": raise SystemExit("refusing to start: SUPABASE_READ_KEY is a service_role key.")
+
+def load_protected_roster(path):
+    """One SHA-256 per line ('#' comments allowed), exported from the GradeIQ protected roster/overlay. Fails closed if unreadable."""
+    hs = set()
+    with open(path) as fh:
+        for line in fh:
+            t = line.split("#")[0].strip().lower()
+            if t:
+                if not re.fullmatch(r"[0-9a-f]{64}", t): raise SystemExit("protected roster contains a non-SHA-256 line")
+                hs.add(t)
+    return frozenset(hs)
 CHUNK = 1 << 20
 
 def sha256_bytes(b): return hashlib.sha256(b).hexdigest()
@@ -78,7 +104,7 @@ def request_for(item, env):
     else:
         bucket, _, path = item["ref"].partition("/")
         url = f"{env['SUPABASE_URL'].rstrip('/')}/storage/v1/object/{bucket}/{urllib.parse.quote(path)}"
-        hdr = {"Authorization": "Bearer " + env["SUPABASE_SERVICE_KEY"], "apikey": env["SUPABASE_SERVICE_KEY"]}
+        hdr = {"Authorization": "Bearer " + env["SUPABASE_READ_KEY"], "apikey": env["SUPABASE_READ_KEY"]}
     return urllib.request.Request(url, headers=hdr)
 
 def download(item, env, part_path, retries=3):
@@ -106,10 +132,11 @@ def download(item, env, part_path, retries=3):
         time.sleep(min(2 ** attempt, 8))
     raise last  # pragma: no cover
 
-def finalize(item, n, digest, out, part_path):
+def finalize(item, n, digest, out, part_path, protected=frozenset()):
     """Compare with the expected size/hash, move the file atomically into place (or quarantine) and build the record."""
     exp = item["expected_sha256"]
-    if exp and digest != exp: status = "HASH_MISMATCH"
+    if digest in protected: status = "PROTECTED_ROSTER_MATCH"  # quarantined, never measured
+    elif exp and digest != exp: status = "HASH_MISMATCH"
     elif item["expected_bytes"] and n != item["expected_bytes"]: status = "SIZE_MISMATCH"
     else: status = "OK" if exp else "OK_NO_EXPECTED_HASH"
     sub = os.path.join(out, "quarantine" if status not in DONE else item["kind"]); os.makedirs(sub, exist_ok=True)
@@ -155,7 +182,7 @@ def still_valid(rec, out, rehash):
         return h.hexdigest() == rec.get("sha256")
     return True
 
-def run(items, out, env, verify_existing=False):
+def run(items, out, env, verify_existing=False, protected=frozenset()):
     os.makedirs(out, exist_ok=True)
     manifest = os.path.join(out, "acquisition_manifest.jsonl")
     recs, corrupt = read_manifest(manifest)
@@ -164,13 +191,13 @@ def run(items, out, env, verify_existing=False):
                                      and (latest[i["key"]]["status"] not in DONE or still_valid(latest[i["key"]], out, verify_existing)))]
     results = []
     for it in todo:
-        need = "GDRIVE_ACCESS_TOKEN" if it["source"] == "drive" else "SUPABASE_SERVICE_KEY"
+        need = "GDRIVE_ACCESS_TOKEN" if it["source"] == "drive" else "SUPABASE_READ_KEY"
         if not env.get(need): raise SystemExit(f"missing environment variable {need}")
         part = os.path.join(out, ".downloading.part")
         os.makedirs(out, exist_ok=True)
         try:
             n, digest = download(it, env, part)
-            rec = finalize(it, n, digest, out, part)
+            rec = finalize(it, n, digest, out, part, protected)
         except urllib.error.HTTPError as e:
             rec = {"key": it["key"], "status": "MISSING_AT_SOURCE" if e.code == 404 else "FETCH_FAILED", "http_status": e.code, "source_ref": it["ref"]}
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
@@ -197,15 +224,19 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--register-dir", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--only-priority", action="store_true"); ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--protected-roster", required=False, help="file of protected SHA-256s (GradeIQ roster+overlay); matches are quarantined")
     ap.add_argument("--verify-existing", action="store_true", help="re-hash files already acquired")
     a = ap.parse_args(argv)
+    guard_credentials(os.environ)
+    protected = load_protected_roster(a.protected_roster) if a.protected_roster else frozenset()
+    if not a.dry_run and not a.protected_roster: print("WARNING: no --protected-roster given; population separation NOT checked", file=sys.stderr)
     items = plan(a.register_dir, a.only_priority)
     if a.dry_run:
         print(f"{len(items)} planned")
         for i in items[:20]: print(i["kind"], i.get("serial") or i.get("cert"), i["source"], i["name"])
         return 0
-    env = {k: os.environ.get(k, "") for k in ("GDRIVE_ACCESS_TOKEN", "SUPABASE_URL", "SUPABASE_SERVICE_KEY", "DRIVE_API_BASE")}
-    s = run(items, a.out, env, a.verify_existing)
+    env = {k: os.environ.get(k, "") for k in ("GDRIVE_ACCESS_TOKEN", "SUPABASE_URL", "SUPABASE_READ_KEY", "DRIVE_API_BASE")}
+    s = run(items, a.out, env, a.verify_existing, protected)
     print(json.dumps(s, indent=1))
     return 0 if s["not_yet_acquired"] == 0 and not s["corrupt_manifest_lines"] and not any(
         k not in DONE for k in s["by_status"]) else 1

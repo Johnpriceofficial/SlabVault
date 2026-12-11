@@ -28,7 +28,7 @@ class Base(unittest.TestCase):
         Srv.files, Srv.hits = {}, []
         self.srv = HTTPServer(("127.0.0.1", 0), Srv); threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.shutdown)
-        self.env = {"GDRIVE_ACCESS_TOKEN": "tok-SECRET", "SUPABASE_SERVICE_KEY": "key-SECRET",
+        self.env = {"GDRIVE_ACCESS_TOKEN": "tok-SECRET", "SUPABASE_READ_KEY": "key-SECRET",
                     "DRIVE_API_BASE": f"http://127.0.0.1:{self.srv.server_port}", "SUPABASE_URL": f"http://127.0.0.1:{self.srv.server_port}"}
         self.out = os.path.join(self.tmp.name, "out"); self.reg = os.path.join(self.tmp.name, "reg"); os.makedirs(self.reg)
     def write_reg(self, raws, slabs=()):
@@ -111,6 +111,25 @@ class Acquire(Base):
         self.assertEqual(Srv.hits[0][1], "Bearer tok-SECRET")
         for root, _, files in os.walk(self.out):
             for f in files: self.assertNotIn(b"SECRET", open(os.path.join(root, f), "rb").read())
+
+class Guards(Base):
+    def test_service_key_refused(self):
+        for k in A.BROAD_ENV:
+            with self.assertRaises(SystemExit): A.guard_credentials({k: "x"})
+    def test_service_role_jwt_refused_and_anon_allowed(self):
+        import base64
+        mk = lambda role: "h." + base64.urlsafe_b64encode(json.dumps({"role": role}).encode()).decode().rstrip("=") + ".s"
+        with self.assertRaises(SystemExit): A.guard_credentials({"SUPABASE_READ_KEY": mk("service_role")})
+        A.guard_credentials({"SUPABASE_READ_KEY": mk("anon")})
+    def test_protected_roster_match_is_quarantined_and_fails(self):
+        it = self.item(data=b"P" * 500)
+        r = os.path.join(self.tmp.name, "roster.txt"); open(r, "w").write("# roster\n" + H(b"P" * 500) + "\n")
+        s = A.run([it], self.out, self.env, protected=A.load_protected_roster(r))
+        self.assertEqual(s["by_status"], {"PROTECTED_ROSTER_MATCH": 1}); self.assertEqual(s["not_yet_acquired"], 1)
+        self.assertTrue(os.listdir(os.path.join(self.out, "quarantine")))
+    def test_bad_roster_line_fails_closed(self):
+        r = os.path.join(self.tmp.name, "r.txt"); open(r, "w").write("notahash\n")
+        with self.assertRaises(SystemExit): A.load_protected_roster(r)
 
 class Axes(unittest.TestCase):
     def test_front_back_axis_rules(self):
