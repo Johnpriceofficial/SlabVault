@@ -44,7 +44,9 @@ def guard_credentials(environ):
         if role == "service_role": raise SystemExit("refusing to start: SUPABASE_READ_KEY is a service_role key.")
 
 def load_protected_roster(path):
-    """One SHA-256 per line ('#' comments allowed), exported from the GradeIQ protected roster/overlay. Fails closed if unreadable."""
+    """One SHA-256 per line ('#' comments allowed), exported from the GradeIQ protected roster/overlay. Fails closed if
+    unreadable, empty or malformed. Each hash MUST be the SHA-256 of the ORIGINAL FILE BYTES (the same bytes this tool hashes
+    on download), never of decoded pixels or a re-encoded copy."""
     hs = set()
     with open(path) as fh:
         for line in fh:
@@ -52,6 +54,7 @@ def load_protected_roster(path):
             if t:
                 if not re.fullmatch(r"[0-9a-f]{64}", t): raise SystemExit("protected roster contains a non-SHA-256 line")
                 hs.add(t)
+    if not hs: raise SystemExit("protected roster is empty: refusing to start (an empty roster enforces nothing)")
     return frozenset(hs)
 CHUNK = 1 << 20
 
@@ -228,8 +231,9 @@ def main(argv=None):
     ap.add_argument("--verify-existing", action="store_true", help="re-hash files already acquired")
     a = ap.parse_args(argv)
     guard_credentials(os.environ)
+    if not a.dry_run and not a.protected_roster:
+        raise SystemExit("refusing to start: --protected-roster is required for real acquisition (population separation)")
     protected = load_protected_roster(a.protected_roster) if a.protected_roster else frozenset()
-    if not a.dry_run and not a.protected_roster: print("WARNING: no --protected-roster given; population separation NOT checked", file=sys.stderr)
     items = plan(a.register_dir, a.only_priority)
     if a.dry_run:
         print(f"{len(items)} planned")

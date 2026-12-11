@@ -127,6 +127,12 @@ class Guards(Base):
         s = A.run([it], self.out, self.env, protected=A.load_protected_roster(r))
         self.assertEqual(s["by_status"], {"PROTECTED_ROSTER_MATCH": 1}); self.assertEqual(s["not_yet_acquired"], 1)
         self.assertTrue(os.listdir(os.path.join(self.out, "quarantine")))
+    def test_empty_roster_and_missing_roster_refuse_to_start(self):
+        r = os.path.join(self.tmp.name, "e.txt"); open(r, "w").write("# only a comment\n\n")
+        with self.assertRaises(SystemExit): A.load_protected_roster(r)
+        self.write_reg([["u1", "152", "1", "d1", "a.png", "1", "aa"]])
+        with self.assertRaises(SystemExit): A.main(["--register-dir", self.reg, "--out", self.out])   # real run, no roster
+        self.assertEqual(A.main(["--register-dir", self.reg, "--out", self.out, "--dry-run"]), 0)      # dry run needs none
     def test_bad_roster_line_fails_closed(self):
         r = os.path.join(self.tmp.name, "r.txt"); open(r, "w").write("notahash\n")
         with self.assertRaises(SystemExit): A.load_protected_roster(r)
