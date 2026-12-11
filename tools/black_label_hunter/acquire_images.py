@@ -61,6 +61,8 @@ def load_protected_roster(path):
     print(f"roster preflight OK: {len(hs)} hashes", file=sys.stderr)
     return frozenset(hs)
 
+CHUNK = 1 << 20
+
 def selftest(roster_path, sample_path):
     """Prove a known original file is quarantined by the real finalize() path under this roster. Returns exit code."""
     import shutil, tempfile
