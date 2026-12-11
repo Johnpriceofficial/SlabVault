@@ -1,27 +1,46 @@
 #!/usr/bin/env python3
-"""Resumable, read-only acquisition of original card images for the Black Label Hunter (run on an AUTHORIZED machine).
+"""Resumable, read-only acquisition of ORIGINAL card images for the Black Label Hunter (run on an authorized machine).
 
-Sources (nothing is modified remotely):
-  raw cards  -> original scanner PNG in Google Drive      (drive_file_id in raw_register.csv)
-  slabs      -> CGC-API cert images in Supabase Storage   (image_storage_paths in slab_register.csv, bucket/path)
-Credentials come ONLY from the environment and are never written to disk or logged:
-  GDRIVE_ACCESS_TOKEN   OAuth access token with drive.readonly
-  SUPABASE_URL          https://<ref>.supabase.co
-  SUPABASE_SERVICE_KEY  service-role key (read-only use here)
-Every file is hashed with SHA-256 and compared with the hash on record; a mismatch is recorded, never silently accepted.
-Originals are saved byte-for-byte. State lives in OUT/acquisition_manifest.jsonl, so a rerun skips finished items.
+This tool proves ACQUISITION INTEGRITY only: the bytes saved are the bytes the source served, and (when a trusted
+expected hash exists) they match it. It does NOT prove which physical card or which face an image shows; that needs a
+separate, independent identity and orientation review.
 
-  python3 -I acquire_images.py --register-dir data/black_label_hunter --out ./originals [--limit N] [--only-priority] [--dry-run]
+Sources (read-only):
+  raw cards -> original scanner PNG in Google Drive      (one side-by-side image per specimen)
+  slabs     -> cert images in Supabase Storage           (bucket/path)
+Credentials are read ONLY from the environment, never written to disk or logged:
+  GDRIVE_ACCESS_TOKEN (drive.readonly), SUPABASE_URL, SUPABASE_SERVICE_KEY
+Register inputs live in a PRIVATE, gitignored directory and are never committed:
+  <register-dir>/raw_register.csv, <register-dir>/slab_register.csv
+
+Guarantees: streamed download to *.part, length check, fsync, atomic rename; originals are never modified; hash mismatches
+go to quarantine/ and fail the run; manifest records are individually checksummed and resumable; no fabricated hashes.
+Expected hashes come from the importer's own records (raw: cvp_drive_file_ledger.source_sha256; slabs: cvp_slab_images.sha256).
+Those are trusted source records, not independent verification, and their exact hashing scope is confirmed only by a match.
+
+  python3 -I acquire_images.py --register-dir private/black_label_hunter --out ./originals [--only-priority] [--dry-run] [--verify-existing]
+Exit code 0 only when every attempted item is OK.
 """
-import argparse, csv, hashlib, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, csv, hashlib, http.client, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
-PRIORITY_RAW_SERIALS = {"152", "771", "772", "786", "282", "301"}      # Eevee ex 174 tie, Pikachu, Abomasnow (all-axes-consistent on stored data)
+PRIORITY_RAW_SERIALS = {"152", "771", "772", "786", "282", "301"}
 PRIORITY_CERTS = {"6272795009", "6228927021", "6228927022", "6161798138"}
+DONE = {"OK", "OK_NO_EXPECTED_HASH"}
+TERMINAL = DONE | {"HASH_MISMATCH", "SIZE_MISMATCH", "MISSING_AT_SOURCE"}
+CHUNK = 1 << 20
 
 def sha256_bytes(b): return hashlib.sha256(b).hexdigest()
 
+def safe_name(key, name):
+    """File name derived from the stable physical-copy key; never from remote text (no path traversal)."""
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", key)[:80]
+    ext = os.path.splitext(name or "")[1]
+    ext = ext if re.fullmatch(r"\.[A-Za-z0-9]{1,5}", ext or "") else ".bin"
+    return stem + ext
+
 def plan(register_dir, only_priority=False):
-    """Ordered work list: priority copies first, then raw by value desc (unvalued last), then slabs by value desc."""
+    """Ordered work list (priority copies first, then raw by value desc with unvalued last, then slabs by value desc).
+    Raises on duplicate keys or a Drive file id shared by two specimens: two physical copies must never share a source file."""
     items = []
     with open(os.path.join(register_dir, "raw_register.csv"), newline="") as fh:
         for r in csv.DictReader(fh):
@@ -29,7 +48,8 @@ def plan(register_dir, only_priority=False):
             prio = r["public_serial"] in PRIORITY_RAW_SERIALS
             rank = int(r["rank_by_market_ref"]) if r["rank_by_market_ref"] else 10**9
             items.append(dict(kind="raw", key=r["specimen_uuid"], serial=r["public_serial"], source="drive", ref=r["drive_file_id"],
-                              name=r["drive_file_name"], expected_sha256=r["drive_source_sha256"], expected_bytes=int(r["drive_bytes"] or 0),
+                              name=r["drive_file_name"], expected_sha256=(r["drive_source_sha256"] or "").lower(),
+                              expected_sha256_origin="importer_ledger_source_sha256", expected_bytes=int(r["drive_bytes"] or 0),
                               order=(0 if prio else 1, rank, int(r["public_serial"])), priority=prio))
     with open(os.path.join(register_dir, "slab_register.csv"), newline="") as fh:
         for r in csv.DictReader(fh):
@@ -38,70 +58,157 @@ def plan(register_dir, only_priority=False):
             shas = r["image_sha256s"].split("|") if r["image_sha256s"] else []
             for i, p in enumerate(paths):
                 items.append(dict(kind="slab", key=f'{r["slab_uuid"]}#{i}', cert=r["certification_number"], source="supabase", ref=p,
-                                  name=os.path.basename(p), expected_sha256=shas[i] if i < len(shas) else "", expected_bytes=0,
+                                  name=os.path.basename(p), expected_sha256=(shas[i] if i < len(shas) else "").lower(),
+                                  expected_sha256_origin="storage_record_sha256", expected_bytes=0,
                                   order=(0 if prio else 2, int(r["rank_by_value"]), i), priority=prio))
+    keys, refs = set(), {}
+    for it in items:
+        if it["key"] in keys: raise ValueError("duplicate physical-copy key " + it["key"])
+        keys.add(it["key"])
+        if refs.setdefault((it["source"], it["ref"]), it["key"]) != it["key"]:
+            raise ValueError("source file shared by two keys: " + it["ref"])
     items.sort(key=lambda x: x["order"])
     return [i for i in items if i["priority"]] if only_priority else items
 
-def fetch(item, env):
+def request_for(item, env):
     if item["source"] == "drive":
-        url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(item['ref'])}?alt=media&supportsAllDrives=true"
+        base = env.get("DRIVE_API_BASE") or "https://www.googleapis.com"
+        url = f"{base.rstrip('/')}/drive/v3/files/{urllib.parse.quote(item['ref'])}?alt=media&supportsAllDrives=true"
         hdr = {"Authorization": "Bearer " + env["GDRIVE_ACCESS_TOKEN"]}
     else:
         bucket, _, path = item["ref"].partition("/")
         url = f"{env['SUPABASE_URL'].rstrip('/')}/storage/v1/object/{bucket}/{urllib.parse.quote(path)}"
         hdr = {"Authorization": "Bearer " + env["SUPABASE_SERVICE_KEY"], "apikey": env["SUPABASE_SERVICE_KEY"]}
-    with urllib.request.urlopen(urllib.request.Request(url, headers=hdr), timeout=120) as resp:
-        return resp.read()
+    return urllib.request.Request(url, headers=hdr)
 
-def done_keys(manifest):
-    keys = set()
-    if os.path.exists(manifest):
-        for line in open(manifest):
+def download(item, env, part_path, retries=3):
+    """Stream to part_path; return (bytes_written, sha256). Raises on short reads; retries 429/5xx and network errors."""
+    last = None
+    for attempt in range(retries):
+        try:
+            h, n = hashlib.sha256(), 0
+            with urllib.request.urlopen(request_for(item, env), timeout=120) as resp, open(part_path, "wb") as out:
+                declared = resp.headers.get("Content-Length")
+                while True:
+                    chunk = resp.read(CHUNK)
+                    if not chunk: break
+                    out.write(chunk); h.update(chunk); n += len(chunk)
+                out.flush(); os.fsync(out.fileno())
+            if declared is not None and n != int(declared):
+                raise OSError(f"short read {n} of {declared}")
+            return n, h.hexdigest()
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404) or attempt == retries - 1: raise
+            last = e
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:  # incl. IncompleteRead
+            last = e
+            if attempt == retries - 1: raise
+        time.sleep(min(2 ** attempt, 8))
+    raise last  # pragma: no cover
+
+def finalize(item, n, digest, out, part_path):
+    """Compare with the expected size/hash, move the file atomically into place (or quarantine) and build the record."""
+    exp = item["expected_sha256"]
+    if exp and digest != exp: status = "HASH_MISMATCH"
+    elif item["expected_bytes"] and n != item["expected_bytes"]: status = "SIZE_MISMATCH"
+    else: status = "OK" if exp else "OK_NO_EXPECTED_HASH"
+    sub = os.path.join(out, "quarantine" if status not in DONE else item["kind"]); os.makedirs(sub, exist_ok=True)
+    final = os.path.join(sub, safe_name(item["key"], item["name"]))
+    os.replace(part_path, final)  # atomic on the same filesystem
+    return {"key": item["key"], "physical_id": item["key"].split("#")[0], "kind": item["kind"], "serial": item.get("serial"),
+            "cert": item.get("cert"), "file": os.path.relpath(final, out), "bytes": n, "sha256": digest,
+            "expected_sha256": exp or None, "expected_sha256_origin": item["expected_sha256_origin"] if exp else None,
+            "expected_bytes": item["expected_bytes"] or None, "status": status, "source": item["source"],
+            "source_ref": item["ref"], "identity_verified": False, "orientation_verified": False,
+            "acquired_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+def seal(rec):
+    body = json.dumps(rec, sort_keys=True, separators=(",", ":"))
+    return json.dumps(dict(rec, record_sha256=sha256_bytes(body.encode())), sort_keys=True)
+
+def read_manifest(path):
+    """Valid records only; returns (records, corrupt_line_count). A torn last line from a crash is skipped and counted."""
+    recs, bad = [], 0
+    if os.path.exists(path):
+        for line in open(path):
+            line = line.strip()
+            if not line: continue
             try:
-                rec = json.loads(line)
-                if rec.get("status") in ("OK", "HASH_MISMATCH"): keys.add(rec["key"])
-            except ValueError: pass
-    return keys
+                r = json.loads(line); claimed = r.pop("record_sha256")
+                if sha256_bytes(json.dumps(r, sort_keys=True, separators=(",", ":")).encode()) != claimed: raise ValueError
+                recs.append(r)
+            except (ValueError, KeyError, TypeError):
+                bad += 1
+    return recs, bad
 
-def store(item, data, out):
-    """Write the bytes unmodified and return the manifest record (hash compared with the recorded one)."""
-    digest = sha256_bytes(data)
-    exp = (item["expected_sha256"] or "").lower()
-    status = "OK" if (not exp or digest == exp) else "HASH_MISMATCH"
-    sub = os.path.join(out, item["kind"]); os.makedirs(sub, exist_ok=True)
-    fname = f'{item["key"].replace("#", "_")}__{item["name"]}'
-    path = os.path.join(sub, fname)
-    with open(path, "wb") as fh: fh.write(data)
-    return {"key": item["key"], "kind": item["kind"], "serial": item.get("serial"), "cert": item.get("cert"), "file": os.path.relpath(path, out),
-            "bytes": len(data), "sha256": digest, "expected_sha256": exp or None, "hash_check": "NO_EXPECTED_HASH" if not exp else status,
-            "source": item["source"], "source_ref": item["ref"], "status": status, "acquired_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+def append_record(path, rec):
+    with open(path, "a") as fh:
+        fh.write(seal(rec) + "\n"); fh.flush(); os.fsync(fh.fileno())
+
+def still_valid(rec, out, rehash):
+    p = os.path.join(out, rec.get("file", ""))
+    if not os.path.isfile(p) or os.path.getsize(p) != rec.get("bytes"): return False
+    if rehash:
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for c in iter(lambda: fh.read(CHUNK), b""): h.update(c)
+        return h.hexdigest() == rec.get("sha256")
+    return True
+
+def run(items, out, env, verify_existing=False):
+    os.makedirs(out, exist_ok=True)
+    manifest = os.path.join(out, "acquisition_manifest.jsonl")
+    recs, corrupt = read_manifest(manifest)
+    latest = {r["key"]: r for r in recs}
+    todo = [i for i in items if not (i["key"] in latest and latest[i["key"]]["status"] in TERMINAL
+                                     and (latest[i["key"]]["status"] not in DONE or still_valid(latest[i["key"]], out, verify_existing)))]
+    results = []
+    for it in todo:
+        need = "GDRIVE_ACCESS_TOKEN" if it["source"] == "drive" else "SUPABASE_SERVICE_KEY"
+        if not env.get(need): raise SystemExit(f"missing environment variable {need}")
+        part = os.path.join(out, ".downloading.part")
+        os.makedirs(out, exist_ok=True)
+        try:
+            n, digest = download(it, env, part)
+            rec = finalize(it, n, digest, out, part)
+        except urllib.error.HTTPError as e:
+            rec = {"key": it["key"], "status": "MISSING_AT_SOURCE" if e.code == 404 else "FETCH_FAILED", "http_status": e.code, "source_ref": it["ref"]}
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            rec = {"key": it["key"], "status": "FETCH_FAILED", "error": type(e).__name__, "source_ref": it["ref"]}
+        finally:
+            if os.path.exists(part): os.remove(part)
+        append_record(manifest, rec); results.append(rec)
+    recs, corrupt = read_manifest(manifest)
+    final = {r["key"]: r for r in recs}
+    seen = {}
+    dup = []
+    for r in final.values():
+        if r.get("sha256"):
+            if r["sha256"] in seen: dup.append((seen[r["sha256"]], r["key"]))
+            seen[r["sha256"]] = r["key"]
+    summary = {"planned": len(items), "attempted_now": len(todo), "corrupt_manifest_lines": corrupt,
+               "by_status": {s: sum(1 for k in (i["key"] for i in items) if final.get(k, {}).get("status") == s) for s in
+                             sorted({r["status"] for r in final.values()})},
+               "not_yet_acquired": sum(1 for i in items if final.get(i["key"], {}).get("status") not in DONE),
+               "duplicate_content_across_keys": dup}
+    return summary
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--register-dir", required=True); ap.add_argument("--out", required=True)
-    ap.add_argument("--limit", type=int, default=0); ap.add_argument("--only-priority", action="store_true"); ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--only-priority", action="store_true"); ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--verify-existing", action="store_true", help="re-hash files already acquired")
     a = ap.parse_args(argv)
     items = plan(a.register_dir, a.only_priority)
-    os.makedirs(a.out, exist_ok=True)
-    manifest = os.path.join(a.out, "acquisition_manifest.jsonl")
-    todo = [i for i in items if i["key"] not in done_keys(manifest)]
-    if a.limit: todo = todo[: a.limit]
-    print(f"{len(items)} planned, {len(todo)} to do")
     if a.dry_run:
-        for i in todo[:20]: print(i["kind"], i.get("serial") or i.get("cert"), i["source"], i["name"])
+        print(f"{len(items)} planned")
+        for i in items[:20]: print(i["kind"], i.get("serial") or i.get("cert"), i["source"], i["name"])
         return 0
-    env = {k: os.environ.get(k, "") for k in ("GDRIVE_ACCESS_TOKEN", "SUPABASE_URL", "SUPABASE_SERVICE_KEY")}
-    for it in todo:
-        need = "GDRIVE_ACCESS_TOKEN" if it["source"] == "drive" else "SUPABASE_SERVICE_KEY"
-        if not env[need]: sys.exit(f"missing environment variable {need}")
-        try:
-            rec = store(it, fetch(it, env), a.out)
-        except (urllib.error.URLError, OSError) as e:
-            rec = {"key": it["key"], "status": "FETCH_FAILED", "error": type(e).__name__, "source_ref": it["ref"]}
-        with open(manifest, "a") as fh: fh.write(json.dumps(rec) + "\n")
-        print(rec["status"], it["key"])
-    return 0
+    env = {k: os.environ.get(k, "") for k in ("GDRIVE_ACCESS_TOKEN", "SUPABASE_URL", "SUPABASE_SERVICE_KEY", "DRIVE_API_BASE")}
+    s = run(items, a.out, env, a.verify_existing)
+    print(json.dumps(s, indent=1))
+    return 0 if s["not_yet_acquired"] == 0 and not s["corrupt_manifest_lines"] and not any(
+        k not in DONE for k in s["by_status"]) else 1
 
 if __name__ == "__main__":
     sys.exit(main())

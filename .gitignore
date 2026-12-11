@@ -1,0 +1,10 @@
+# Private inventory data, originals and credentials never belong in this (public) repo.
+private/
+originals/
+*.part
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.pem
+*.key
