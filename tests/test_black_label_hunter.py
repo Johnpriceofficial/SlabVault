@@ -131,6 +131,24 @@ class Guards(Base):
         r = os.path.join(self.tmp.name, "r.txt"); open(r, "w").write("notahash\n")
         with self.assertRaises(SystemExit): A.load_protected_roster(r)
 
+class FrozenTree(unittest.TestCase):
+    def setUp(self):
+        import subprocess, verify_frozen_tree as V
+        self.V, self.sp = V, subprocess
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup); self.d = self.tmp.name
+        g = lambda *a: subprocess.run(["git", "-C", self.d, *a], check=True, capture_output=True)
+        g("init", "-q"); g("config", "user.email", "t@t"); g("config", "user.name", "t")
+        open(os.path.join(self.d, "a.py"), "w").write("x=1\n"); os.makedirs(os.path.join(self.d, "s")); open(os.path.join(self.d, "s", "b.txt"), "w").write("hi")
+        g("add", "-A"); g("commit", "-qm", "c"); self.c = g("rev-parse", "HEAD").stdout.decode().strip()
+    def test_clean_tree_verifies(self):
+        problems, summ = self.V.verify(self.d, self.c); self.assertEqual(problems, []); self.assertEqual(summ["files"], 2)
+    def test_same_size_byte_change_is_caught_even_if_index_is_refreshed(self):
+        open(os.path.join(self.d, "a.py"), "w").write("x=2\n"); self.sp.run(["git", "-C", self.d, "update-index", "--assume-unchanged", "a.py"])
+        self.assertTrue(any("a.py" in p for p in self.V.verify(self.d, self.c)[0]))
+    def test_extra_ignored_file_and_wrong_head_and_short_id(self):
+        open(os.path.join(self.d, "x.pyc"), "w").write("z"); self.assertTrue(any("x.pyc" in p for p in self.V.verify(self.d, self.c)[0]))
+        self.assertTrue(self.V.verify(self.d, self.c[:7])[0])
+
 class Axes(unittest.TestCase):
     def test_front_back_axis_rules(self):
         self.assertEqual(B.front_axis(49.3, 3.0), "CONSISTENT_WITH_50_50")

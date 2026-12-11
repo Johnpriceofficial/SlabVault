@@ -16,7 +16,8 @@ ls -l private/black_label_hunter/*.csv
 # 3. Dependencies (acquisition script is stdlib-only). GradeIQ engine needs the interpreter it pins (3.12.13):
 git clone git@github.com:Johnpriceofficial/gradeiq-engine.git ~/gradeiq-engine
 # Real-card runs use the FROZEN tree 45bc3215e8b2a4cd5dffcae0ca5fc70ab6d2bf8d (NOT main 57ff8c6). Verify before any read:
-git -C ~/gradeiq-engine checkout 45bc3215e8b2a4cd5dffcae0ca5fc70ab6d2bf8d && git -C ~/gradeiq-engine status --porcelain   # must print nothing
+git -C ~/gradeiq-engine checkout 45bc3215e8b2a4cd5dffcae0ca5fc70ab6d2bf8d
+python3 -I tools/black_label_hunter/verify_frozen_tree.py --repo ~/gradeiq-engine --commit 45bc3215e8b2a4cd5dffcae0ca5fc70ab6d2bf8d   # must end FROZEN_TREE_VERIFIED; hashes every file's bytes, flags extras (e.g. .pyc). Record the printed tree/listing hash.
 python3 --version   # compare with the engine's pinned 3.12.13; create the venv from that interpreter
 # 4. Credentials from your own secret store, env only (do not echo)
 read -rs GDRIVE_ACCESS_TOKEN; export GDRIVE_ACCESS_TOKEN
